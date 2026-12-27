@@ -218,6 +218,8 @@ void Slic3r::GUI::GLCanvas3D::load_render_colors()
 namespace Slic3r {
 namespace GUI {
 
+static int preview_bed_opacity_percent(); // defined further down
+
 static void pan_camera(Camera& camera, const Vec2d& screen_delta, const Vec3d& anchor)
 {
     // Orca: Derive world-units-per-pixel from the projection which produced the visible frame.
@@ -3622,17 +3624,35 @@ void GLCanvas3D::_render_scene(const Camera& camera, const Size& cnv_size)
     else if (m_canvas_type == ECanvasType::CanvasPreview && m_render_preview) {
         // Before the shadow pass, so the cut away part casts no shadow.
         m_gcode_viewer.set_clipping_plane(_get_section_view_plane());
+        const int  bed_opacity = preview_bed_opacity_percent();
+        const bool faded_bed   = bed_opacity < 100;
+        if (faded_bed) {
+            // Draw the plate first, blend the background back over it, then forget its depth
+            // so that the print is never affected by the fade or hidden behind the plate.
+            _render_bed(camera.get_view_matrix(), camera.get_projection_matrix(), !camera.is_looking_downward(), m_show_world_axes);
+            _render_platelist(camera.get_view_matrix(), camera.get_projection_matrix(), !camera.is_looking_downward(), only_current, true, hover_id);
+            glsafe(::glEnable(GL_BLEND));
+            glsafe(::glBlendColor(0.0f, 0.0f, 0.0f, 1.0f - bed_opacity / 100.0f));
+            glsafe(::glBlendFunc(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA));
+            _render_background();
+            glsafe(::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
+            glsafe(::glDisable(GL_BLEND));
+            glsafe(::glClear(GL_DEPTH_BUFFER_BIT));
+        }
         _render_objects(GLVolumeCollection::ERenderType::Opaque, !m_gizmos.is_running());
         _render_sla_slices();
         _render_selection();
         m_frame_profiler.mark("objects");
-        _render_bed(camera.get_view_matrix(), camera.get_projection_matrix(), !camera.is_looking_downward(), m_show_world_axes);
+        if (!faded_bed)
+            _render_bed(camera.get_view_matrix(), camera.get_projection_matrix(), !camera.is_looking_downward(), m_show_world_axes);
         m_frame_profiler.mark("bed");
-        _render_platelist(camera.get_view_matrix(), camera.get_projection_matrix(), !camera.is_looking_downward(), only_current, true, hover_id);
+        if (!faded_bed)
+            _render_platelist(camera.get_view_matrix(), camera.get_projection_matrix(), !camera.is_looking_downward(), only_current, true, hover_id);
         m_frame_profiler.mark("plates");
         _render_selection_outline();
         // Realistic view: the print casts a shadow onto the plate here as it does in View3D.
-        _render_shadows(camera.get_view_matrix(), camera.get_projection_matrix());
+        if (!faded_bed)
+            _render_shadows(camera.get_view_matrix(), camera.get_projection_matrix());
         m_frame_profiler.mark("shadows");
         // BBS: GUI refactor: add canvas size as parameters
         _render_gcode(cnv_size.get_width(), cnv_size.get_height());
@@ -9920,6 +9940,13 @@ void GLCanvas3D::_capture_scene_cache(const Camera& camera)
     m_scene_cache.capture(_scene_cache_key(camera));
 }
 
+// Build plate opacity used by the Preview tab, in percent (0-100).
+static int preview_bed_opacity_percent()
+{
+    const std::string value = wxGetApp().app_config->get("preview_bed_opacity");
+    return value.empty() ? 100 : std::clamp(std::atoi(value.c_str()), 0, 100);
+}
+
 void GLCanvas3D::_render_background()
 {
     bool use_error_color = false;
@@ -11357,6 +11384,22 @@ void GLCanvas3D::_render_overlays()
     _render_3d_navigator();
 
     _render_canvas_toolbar();
+
+    if (m_canvas_type == ECanvasType::CanvasPreview) {
+        ImGuiWrapper& imgui   = *wxGetApp().imgui();
+        int           opacity = preview_bed_opacity_percent();
+        // Starts at the lower left; it can be dragged elsewhere.
+        imgui.set_next_window_pos(10.0f, 0.7f * get_canvas_size().get_height(), ImGuiCond_FirstUseEver);
+        imgui.begin(std::string("Bed opacity"), ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse);
+        ImGui::PushItemWidth(12.0f * ImGui::GetFontSize());
+        if (ImGui::SliderInt("##preview_bed_opacity", &opacity, 0, 100, "%d%%")) {
+            wxGetApp().app_config->set("preview_bed_opacity", std::to_string(std::clamp(opacity, 0, 100)));
+            set_as_dirty(); // redraw the 3D scene, not only the overlay
+            request_extra_frame();
+        }
+        ImGui::PopItemWidth();
+        imgui.end();
+    }
 
     // Recorded by the scene pass, which a reused frame skips.
     wxGetApp().plater()->get_partplate_list().render_hover_tooltip();
